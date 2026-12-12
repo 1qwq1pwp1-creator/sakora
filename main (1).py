@@ -1,0 +1,1020 @@
+import asyncio
+import os
+import platform
+import random
+import time
+import traceback
+from io import BytesIO
+from typing import Optional
+
+import aiosqlite
+import discord
+from discord import app_commands
+from discord.ext import commands, tasks
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+try:
+    import resource  # Linux / macOS only
+except ImportError:  # Windows
+    resource = None
+
+# =====================================================
+# 設定（都可以在 Railway 的 Variables 裡覆蓋）
+# =====================================================
+TOKEN = os.getenv("DISCORD_TOKEN")
+DB_PATH = os.getenv("DB_PATH", "data/bot.db")
+
+START_BALANCE = int(os.getenv("START_BALANCE", "1000"))  # 新玩家初始金錢
+DAILY_AMOUNT = int(os.getenv("DAILY_AMOUNT", "10000"))   # 每日獎勵
+HOURLY_AMOUNT = int(os.getenv("HOURLY_AMOUNT", "2000"))  # 每小時獎勵
+MIN_BET = int(os.getenv("MIN_BET", "10"))
+MAX_BET = int(os.getenv("MAX_BET", "100000"))
+CURRENCY = os.getenv("CURRENCY_SYMBOL", "🪙")
+HOUSE_FACTOR = float(os.getenv("HOUSE_FACTOR", "0.80"))  # Hilo 基本回報率（越小越難賺）
+# Hilo 爆牌率（%）：每一步不管猜哪邊，都有這個機率直接抽到「猜錯」的牌
+BUST_CHANCE = min(max(float(os.getenv("BUST_CHANCE", "20")), 0.0), 90.0) / 100
+# Hilo 幸運命中率（%）：每一步有這個機率，不管猜的那邊機率多小，都直接抽到「猜對」的牌
+LUCKY_CHANCE = min(max(float(os.getenv("LUCKY_CHANCE", "10")) / 100, 0.0), 0.95 - BUST_CHANCE)
+# Hilo 冷門加碼上限（%）：猜中「機率小的那邊」時，倍率額外加成；越冷門加越多
+COLD_BONUS = max(float(os.getenv("COLD_BONUS", "25")), 0.0) / 100
+
+DAY = 86400
+HOUR = 3600
+
+
+def fmt(n: int) -> str:
+    return f"{CURRENCY} {n:,}"
+
+
+# 誰算管理員？（不需要設定任何環境變數）
+#  1. 機器人的擁有者（建立 Application 的人）
+#  2. 伺服器裡有「管理員」權限的人
+#  3. 被擁有者 / 管理員用 /addadmin 加進名單的人
+def is_owner_or_perm(interaction: discord.Interaction) -> bool:
+    return isinstance(interaction.user, discord.Member) and interaction.user.guild_permissions.administrator
+
+
+def admin_only():
+    async def predicate(interaction: discord.Interaction) -> bool:
+        bot = interaction.client
+        if await bot.is_owner(interaction.user):
+            return True
+        if is_owner_or_perm(interaction):
+            return True
+        if await bot.db.is_admin(interaction.user.id):
+            return True
+        raise app_commands.CheckFailure("❌ 只有管理員可以使用這個指令")
+
+    return app_commands.check(predicate)
+
+
+def super_admin_only():
+    """只有機器人擁有者或伺服器管理員可以管理「管理員名單」。"""
+
+    async def predicate(interaction: discord.Interaction) -> bool:
+        if await interaction.client.is_owner(interaction.user) or is_owner_or_perm(interaction):
+            return True
+        raise app_commands.CheckFailure("❌ 只有機器人擁有者或伺服器管理員可以管理管理員名單")
+
+    return app_commands.check(predicate)
+
+
+# =====================================================
+# 資料庫
+# =====================================================
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    user_id     INTEGER PRIMARY KEY,
+    balance     INTEGER NOT NULL DEFAULT 0,
+    last_daily  REAL    NOT NULL DEFAULT 0,
+    last_hourly REAL    NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS admins (
+    user_id INTEGER PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS voice_channels (
+    guild_id   INTEGER PRIMARY KEY,
+    channel_id INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS voice_stats (
+    guild_id INTEGER PRIMARY KEY,
+    seconds  INTEGER NOT NULL DEFAULT 0
+);
+"""
+
+
+class Database:
+    def __init__(self, path: str):
+        self.path = path
+        self.conn: Optional[aiosqlite.Connection] = None
+
+    async def connect(self):
+        folder = os.path.dirname(self.path)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+        self.conn = await aiosqlite.connect(self.path)
+        await self.conn.executescript(SCHEMA)
+        await self.conn.commit()
+
+    async def close(self):
+        if self.conn:
+            await self.conn.close()
+
+    # ---------- 金錢 ----------
+    async def ensure_user(self, uid: int):
+        await self.conn.execute(
+            "INSERT OR IGNORE INTO users (user_id, balance) VALUES (?, ?)",
+            (uid, START_BALANCE),
+        )
+        await self.conn.commit()
+
+    async def get_balance(self, uid: int) -> int:
+        await self.ensure_user(uid)
+        async with self.conn.execute("SELECT balance FROM users WHERE user_id = ?", (uid,)) as c:
+            row = await c.fetchone()
+        return row[0]
+
+    async def add_balance(self, uid: int, amount: int) -> int:
+        await self.ensure_user(uid)
+        await self.conn.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (amount, uid))
+        await self.conn.commit()
+        return await self.get_balance(uid)
+
+    async def take_balance(self, uid: int, amount: int) -> int:
+        await self.ensure_user(uid)
+        await self.conn.execute(
+            "UPDATE users SET balance = MAX(balance - ?, 0) WHERE user_id = ?", (amount, uid)
+        )
+        await self.conn.commit()
+        return await self.get_balance(uid)
+
+    async def try_spend(self, uid: int, amount: int) -> bool:
+        await self.ensure_user(uid)
+        cur = await self.conn.execute(
+            "UPDATE users SET balance = balance - ? WHERE user_id = ? AND balance >= ?",
+            (amount, uid, amount),
+        )
+        await self.conn.commit()
+        return cur.rowcount > 0
+
+    async def claim(self, uid: int, column: str, cooldown: int, amount: int):
+        """column 只會是 last_daily / last_hourly（程式內固定值）。回傳 (成功與否, 下次可領時間戳)"""
+        await self.ensure_user(uid)
+        now = time.time()
+        cur = await self.conn.execute(
+            f"UPDATE users SET balance = balance + ?, {column} = ? "
+            f"WHERE user_id = ? AND {column} <= ?",
+            (amount, now, uid, now - cooldown),
+        )
+        await self.conn.commit()
+        if cur.rowcount > 0:
+            return True, now + cooldown
+        async with self.conn.execute(f"SELECT {column} FROM users WHERE user_id = ?", (uid,)) as c:
+            row = await c.fetchone()
+        return False, row[0] + cooldown
+
+    async def leaderboard(self, limit: int = 10):
+        async with self.conn.execute(
+            "SELECT user_id, balance FROM users ORDER BY balance DESC LIMIT ?", (limit,)
+        ) as c:
+            return await c.fetchall()
+
+    # ---------- 管理員名單 ----------
+    async def add_admin(self, uid: int):
+        await self.conn.execute("INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (uid,))
+        await self.conn.commit()
+
+    async def remove_admin(self, uid: int):
+        await self.conn.execute("DELETE FROM admins WHERE user_id = ?", (uid,))
+        await self.conn.commit()
+
+    async def is_admin(self, uid: int) -> bool:
+        async with self.conn.execute("SELECT 1 FROM admins WHERE user_id = ?", (uid,)) as c:
+            return await c.fetchone() is not None
+
+    async def list_admins(self):
+        async with self.conn.execute("SELECT user_id FROM admins") as c:
+            return [r[0] for r in await c.fetchall()]
+
+    # ---------- 語音 ----------
+    async def set_voice_channel(self, guild_id: int, channel_id: int):
+        await self.conn.execute(
+            "INSERT INTO voice_channels (guild_id, channel_id) VALUES (?, ?) "
+            "ON CONFLICT(guild_id) DO UPDATE SET channel_id = excluded.channel_id",
+            (guild_id, channel_id),
+        )
+        await self.conn.commit()
+
+    async def remove_voice_channel(self, guild_id: int):
+        await self.conn.execute("DELETE FROM voice_channels WHERE guild_id = ?", (guild_id,))
+        await self.conn.commit()
+
+    async def get_voice_channels(self):
+        async with self.conn.execute("SELECT guild_id, channel_id FROM voice_channels") as c:
+            return await c.fetchall()
+
+    async def add_voice_seconds(self, guild_id: int, seconds: int):
+        await self.conn.execute(
+            "INSERT INTO voice_stats (guild_id, seconds) VALUES (?, ?) "
+            "ON CONFLICT(guild_id) DO UPDATE SET seconds = seconds + excluded.seconds",
+            (guild_id, seconds),
+        )
+        await self.conn.commit()
+
+    async def get_voice_seconds(self, guild_id: int) -> int:
+        async with self.conn.execute("SELECT seconds FROM voice_stats WHERE guild_id = ?", (guild_id,)) as c:
+            row = await c.fetchone()
+        return row[0] if row else 0
+
+
+# =====================================================
+# Bot 本體
+# =====================================================
+class EconomyBot(commands.Bot):
+    def __init__(self):
+        intents = discord.Intents.default()  # 不需要任何特權 Intent
+        super().__init__(command_prefix="!", intents=intents)
+        self.db = Database(DB_PATH)
+        self.start_time = time.time()
+        self.active_hilo: set[int] = set()
+
+    async def setup_hook(self):
+        await self.db.connect()
+        await self.add_cog(General(self))
+        await self.add_cog(Economy(self))
+        await self.add_cog(HiloCog(self))
+        await self.add_cog(VoiceHang(self))
+        await self.add_cog(AdminCog(self))
+        self.tree.on_error = self.on_tree_error
+        await self.tree.sync()  # 啟動時自動同步斜線指令
+
+    async def on_ready(self):
+        print(f"✅ 已登入：{self.user}（ID: {self.user.id}），在 {len(self.guilds)} 個伺服器")
+
+    async def close(self):
+        await self.db.close()
+        await super().close()
+
+    async def on_tree_error(self, interaction: discord.Interaction, error: app_commands.AppCommandError):
+        if isinstance(error, app_commands.CheckFailure):
+            msg = str(error) or "❌ 你沒有權限使用這個指令"
+        else:
+            traceback.print_exception(type(error), error, error.__traceback__)
+            msg = "⚠️ 發生錯誤，請稍後再試"
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(msg, ephemeral=True)
+            else:
+                await interaction.response.send_message(msg, ephemeral=True)
+        except discord.HTTPException:
+            pass
+
+
+# =====================================================
+# 一般：/ping
+# =====================================================
+def format_duration(seconds: float) -> str:
+    seconds = int(seconds)
+    d, rem = divmod(seconds, DAY)
+    h, rem = divmod(rem, HOUR)
+    m, s = divmod(rem, 60)
+    parts = []
+    if d:
+        parts.append(f"{d}天")
+    if h or d:
+        parts.append(f"{h}小時")
+    parts.append(f"{m}分")
+    if not d:
+        parts.append(f"{s}秒")
+    return " ".join(parts)
+
+
+class General(commands.Cog):
+    def __init__(self, bot: EconomyBot):
+        self.bot = bot
+
+    @app_commands.command(name="ping", description="查看機器人狀態與延遲")
+    async def ping(self, interaction: discord.Interaction):
+        t0 = time.perf_counter()
+        await interaction.response.send_message("🏓 測量中…")
+        api_ms = (time.perf_counter() - t0) * 1000
+        ws_ms = self.bot.latency * 1000
+
+        embed = discord.Embed(title="🏓 Pong!", color=discord.Color.green())
+        embed.add_field(name="WebSocket 延遲", value=f"{ws_ms:.0f} ms")
+        embed.add_field(name="API 回應時間", value=f"{api_ms:.0f} ms")
+        embed.add_field(name="運行時間", value=format_duration(time.time() - self.bot.start_time))
+        embed.add_field(name="伺服器數量", value=str(len(self.bot.guilds)))
+        if resource is not None:
+            mem_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+            embed.add_field(name="記憶體使用", value=f"{mem_mb:.0f} MB")
+        embed.add_field(name="版本", value=f"Python {platform.python_version()}\ndiscord.py {discord.__version__}")
+        await interaction.edit_original_response(content=None, embed=embed)
+
+
+# =====================================================
+# 金錢系統
+# =====================================================
+class Economy(commands.Cog):
+    def __init__(self, bot: EconomyBot):
+        self.bot = bot
+
+    @app_commands.command(name="balance", description="查看餘額")
+    @app_commands.describe(member="要查看的人（不填就是自己）")
+    async def balance(self, interaction: discord.Interaction, member: Optional[discord.User] = None):
+        target = member or interaction.user
+        bal = await self.bot.db.get_balance(target.id)
+        embed = discord.Embed(
+            description=f"💰 **{target.display_name}** 的餘額：**{fmt(bal)}**",
+            color=discord.Color.gold(),
+        )
+        await interaction.response.send_message(embed=embed)
+
+    @app_commands.command(name="daily", description="領取每日獎勵")
+    async def daily(self, interaction: discord.Interaction):
+        ok, next_ts = await self.bot.db.claim(interaction.user.id, "last_daily", DAY, DAILY_AMOUNT)
+        if ok:
+            bal = await self.bot.db.get_balance(interaction.user.id)
+            await interaction.response.send_message(
+                f"🎁 領取成功！獲得 **{fmt(DAILY_AMOUNT)}**，目前餘額 **{fmt(bal)}**"
+            )
+        else:
+            await interaction.response.send_message(
+                f"⏳ 你今天已經領過了，下次可領：<t:{int(next_ts)}:R>", ephemeral=True
+            )
+
+    @app_commands.command(name="hourly", description="領取每小時獎勵")
+    async def hourly(self, interaction: discord.Interaction):
+        ok, next_ts = await self.bot.db.claim(interaction.user.id, "last_hourly", HOUR, HOURLY_AMOUNT)
+        if ok:
+            bal = await self.bot.db.get_balance(interaction.user.id)
+            await interaction.response.send_message(
+                f"⏰ 領取成功！獲得 **{fmt(HOURLY_AMOUNT)}**，目前餘額 **{fmt(bal)}**"
+            )
+        else:
+            await interaction.response.send_message(
+                f"⏳ 還沒到時間，下次可領：<t:{int(next_ts)}:R>", ephemeral=True
+            )
+
+    @app_commands.command(name="pay", description="轉帳給其他人")
+    @app_commands.describe(member="收款人", amount="金額")
+    async def pay(self, interaction: discord.Interaction, member: discord.User, amount: app_commands.Range[int, 1]):
+        if member.bot or member.id == interaction.user.id:
+            return await interaction.response.send_message("❌ 不能轉給自己或機器人", ephemeral=True)
+        if not await self.bot.db.try_spend(interaction.user.id, amount):
+            return await interaction.response.send_message("❌ 餘額不足", ephemeral=True)
+        await self.bot.db.add_balance(member.id, amount)
+        await interaction.response.send_message(f"💸 {interaction.user.mention} 轉了 **{fmt(amount)}** 給 {member.mention}")
+
+    @app_commands.command(name="leaderboard", description="財富排行榜")
+    async def leaderboard(self, interaction: discord.Interaction):
+        rows = await self.bot.db.leaderboard(10)
+        if not rows:
+            return await interaction.response.send_message("目前還沒有人上榜")
+        medals = ["🥇", "🥈", "🥉"]
+        lines = []
+        for i, (uid, bal) in enumerate(rows):
+            prefix = medals[i] if i < 3 else f"`{i + 1}.`"
+            lines.append(f"{prefix} <@{uid}> — **{fmt(bal)}**")
+        embed = discord.Embed(title="🏆 財富排行榜", description="\n".join(lines), color=discord.Color.gold())
+        await interaction.response.send_message(embed=embed)
+
+    # ---------- 管理員 ----------
+    @app_commands.command(name="give", description="【管理員】贈與金錢給某人")
+    @app_commands.describe(member="對象", amount="金額")
+    @admin_only()
+    async def give(self, interaction: discord.Interaction, member: discord.User, amount: app_commands.Range[int, 1]):
+        bal = await self.bot.db.add_balance(member.id, amount)
+        await interaction.response.send_message(
+            f"🎁 管理員 {interaction.user.mention} 贈與 {member.mention} **{fmt(amount)}**\n對方目前餘額：**{fmt(bal)}**"
+        )
+
+    @app_commands.command(name="take", description="【管理員】扣除某人的金錢")
+    @app_commands.describe(member="對象", amount="金額")
+    @admin_only()
+    async def take(self, interaction: discord.Interaction, member: discord.User, amount: app_commands.Range[int, 1]):
+        bal = await self.bot.db.take_balance(member.id, amount)
+        await interaction.response.send_message(
+            f"🧾 已扣除 {member.mention} **{fmt(amount)}**，對方目前餘額：**{fmt(bal)}**"
+        )
+
+
+# =====================================================
+# Hilo 高低牌（圖片牌桌 + 按鈕介面）
+# =====================================================
+RANKS = ["A", "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K"]
+SUITS = ["♠", "♥", "♦", "♣"]
+SUIT_EMOJI = {"♠": "♠️", "♥": "♥️", "♦": "♦️", "♣": "♣️"}
+
+
+def draw_card() -> tuple[int, str]:
+    return random.randint(1, 13), random.choice(SUITS)
+
+
+def card_str(rank: int, suit: str) -> str:
+    """一行文字版（牌路用）"""
+    return f"{SUIT_EMOJI[suit]}{RANKS[rank - 1]}"
+
+
+def win_prob(count: int) -> float:
+    """實際勝率 = 幸運命中率 + 正常抽牌的比例 × 牌面機率。count 是「猜中」的點數種類（共 13 種）。"""
+    return LUCKY_CHANCE + (1 - BUST_CHANCE - LUCKY_CHANCE) * count / 13
+
+
+def cold_bonus(count: int) -> float:
+    """冷門加碼倍數：猜的那邊牌越少（越冷門）加碼越多；牌數過半的那邊沒有加碼。"""
+    return 1 + COLD_BONUS * max(0.0, 1 - 2 * count / 13)
+
+
+def step_multiplier(count: int) -> float:
+    """這一步猜對的倍率：勝率越低倍率越高，再乘上冷門加碼。"""
+    return HOUSE_FACTOR / win_prob(count) * cold_bonus(count)
+
+
+def side_text(count: int) -> str:
+    """按鈕 / 機率區塊用的文字：倍率 + 冷門加碼"""
+    text = f"x{step_multiplier(count):.2f}"
+    bonus = cold_bonus(count)
+    if bonus > 1.005:
+        text += f" 🔥+{(bonus - 1) * 100:.0f}%"
+    return text
+
+
+def prob_bar(p: float, width: int = 10) -> str:
+    filled = round(p * width)
+    return "█" * filled + "░" * (width - filled)
+
+
+def prob_line(label: str, p: float, tail: str) -> str:
+    return f"{label}  {prob_bar(p)} {p * 100:5.1f}%  {tail}"
+
+
+# ---------- 牌桌圖片（Pillow 繪製）----------
+IMG_W, IMG_H = 640, 300
+SS = 2  # 超取樣倍率，讓邊緣更平滑
+
+_FONT_PATHS = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "C:/Windows/Fonts/arialbd.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+]
+_font_cache: dict = {}
+
+
+def _font(size: int):
+    size = max(8, int(size))
+    if size in _font_cache:
+        return _font_cache[size]
+    font = None
+    for p in _FONT_PATHS:
+        if os.path.exists(p):
+            try:
+                font = ImageFont.truetype(p, size)
+                break
+            except OSError:
+                pass
+    if font is None:
+        try:
+            font = ImageFont.load_default(size=size)  # Pillow >= 10.1
+        except TypeError:
+            font = ImageFont.load_default()
+    _font_cache[size] = font
+    return font
+
+
+def _draw_suit(d, suit: str, cx: float, cy: float, s: float, color):
+    """在 (cx, cy) 畫出大小約 s 的花色圖案。"""
+    if suit == "♦":
+        d.polygon([(cx, cy - s * 0.62), (cx + s * 0.42, cy), (cx, cy + s * 0.62), (cx - s * 0.42, cy)], fill=color)
+    elif suit == "♥":
+        r = s * 0.27
+        cy = cy - 0.15 * r
+        d.ellipse([cx - 2 * r, cy - 1.55 * r, cx, cy + 0.45 * r], fill=color)
+        d.ellipse([cx, cy - 1.55 * r, cx + 2 * r, cy + 0.45 * r], fill=color)
+        d.polygon([(cx - 1.93 * r, cy - 0.25 * r), (cx + 1.93 * r, cy - 0.25 * r), (cx, cy + 1.95 * r)], fill=color)
+    elif suit == "♠":
+        r = s * 0.27
+        cy = cy - 0.1 * r
+        d.ellipse([cx - 2 * r, cy - 0.45 * r, cx, cy + 1.55 * r], fill=color)
+        d.ellipse([cx, cy - 0.45 * r, cx + 2 * r, cy + 1.55 * r], fill=color)
+        d.polygon([(cx, cy - 1.95 * r), (cx - 1.93 * r, cy + 0.25 * r), (cx + 1.93 * r, cy + 0.25 * r)], fill=color)
+        d.polygon([(cx - 0.7 * r, cy + 2.05 * r), (cx + 0.7 * r, cy + 2.05 * r), (cx, cy + 0.6 * r)], fill=color)
+        d.rectangle([cx - 0.35 * r, cy - 0.1 * r, cx + 0.35 * r, cy + 1.2 * r], fill=color)
+    else:  # ♣
+        r = s * 0.23
+        cy = cy - 0.2 * r
+        for x, y in [(cx, cy - 1.0 * r), (cx - 1.15 * r, cy + 0.6 * r), (cx + 1.15 * r, cy + 0.6 * r)]:
+            d.ellipse([x - r, y - r, x + r, y + r], fill=color)
+        d.ellipse([cx - 0.7 * r, cy - 0.3 * r, cx + 0.7 * r, cy + 1.1 * r], fill=color)
+        d.polygon([(cx - 0.7 * r, cy + 2.1 * r), (cx + 0.7 * r, cy + 2.1 * r), (cx, cy + 0.5 * r)], fill=color)
+
+
+_STATE_RGB = {
+    "play": (255, 214, 102),
+    "win": (87, 242, 135),
+    "lose": (237, 66, 69),
+    "cash": (255, 200, 60),
+    "timeout": (160, 165, 175),
+}
+
+
+def _paste_card(canvas, x, y, scale, rank, suit, face_up=True, dim=False, ring=None):
+    u = scale * SS
+    w, h = int(150 * u), int(210 * u)
+    x, y = int(x), int(y)
+    size = canvas.size
+
+    # 陰影
+    shadow = Image.new("RGBA", size, (0, 0, 0, 0))
+    ImageDraw.Draw(shadow).rounded_rectangle(
+        [x + 3 * u, y + 7 * u, x + w + 3 * u, y + h + 7 * u], radius=14 * u, fill=(0, 0, 0, 120)
+    )
+    shadow = shadow.filter(ImageFilter.GaussianBlur(6 * u))
+    canvas.alpha_composite(shadow)
+
+    layer = Image.new("RGBA", size, (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+
+    if face_up:
+        d.rounded_rectangle([x, y, x + w, y + h], radius=14 * u, fill=(251, 251, 248, 255),
+                            outline=(205, 205, 198, 255), width=max(1, int(1.5 * u)))
+        color = (200, 30, 48, 255) if suit in "♥♦" else (28, 28, 36, 255)
+        label = RANKS[rank - 1]
+
+        # 左上角（右下角用旋轉 180 度的同一張）
+        corner = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        cd = ImageDraw.Draw(corner)
+        ccx = 25 * u
+        cd.text((ccx, 10 * u), label, font=_font(30 * u), fill=color, anchor="mt")
+        _draw_suit(cd, suit, ccx, 62 * u, 24 * u, color)
+        layer.alpha_composite(corner, (x, y))
+        layer.alpha_composite(corner.rotate(180), (x, y))
+
+        # 中央大花色
+        _draw_suit(d, suit, x + w / 2, y + h / 2, 78 * u, color)
+    else:
+        d.rounded_rectangle([x, y, x + w, y + h], radius=14 * u, fill=(44, 62, 140, 255),
+                            outline=(235, 240, 255, 255), width=max(1, int(2.5 * u)))
+        d.rounded_rectangle([x + 9 * u, y + 9 * u, x + w - 9 * u, y + h - 9 * u], radius=9 * u,
+                            outline=(150, 170, 255, 255), width=max(1, int(1.5 * u)))
+        # 菱格底紋
+        step = 22 * u
+        for i in range(-12, 13):
+            off = i * step
+            d.line([(x + w / 2 + off - h / 2, y + h - 12 * u), (x + w / 2 + off + h / 2, y + 12 * u)],
+                   fill=(96, 118, 210, 90), width=max(1, int(1.2 * u)))
+            d.line([(x + w / 2 + off + h / 2, y + h - 12 * u), (x + w / 2 + off - h / 2, y + 12 * u)],
+                   fill=(96, 118, 210, 90), width=max(1, int(1.2 * u)))
+        # 把超出內框的線條蓋回去
+        mask = Image.new("L", size, 0)
+        ImageDraw.Draw(mask).rounded_rectangle([x + 9 * u, y + 9 * u, x + w - 9 * u, y + h - 9 * u], radius=9 * u, fill=255)
+        base = Image.new("RGBA", size, (0, 0, 0, 0))
+        ImageDraw.Draw(base).rounded_rectangle([x, y, x + w, y + h], radius=14 * u, fill=(44, 62, 140, 255))
+        pattern = Image.composite(layer, Image.new("RGBA", size, (0, 0, 0, 0)), mask)
+        layer = Image.alpha_composite(base, pattern)
+        d = ImageDraw.Draw(layer)
+        d.rounded_rectangle([x, y, x + w, y + h], radius=14 * u, outline=(235, 240, 255, 255), width=max(1, int(2.5 * u)))
+        d.rounded_rectangle([x + 9 * u, y + 9 * u, x + w - 9 * u, y + h - 9 * u], radius=9 * u,
+                            outline=(150, 170, 255, 255), width=max(1, int(1.5 * u)))
+        d.ellipse([x + w / 2 - 34 * u, y + h / 2 - 34 * u, x + w / 2 + 34 * u, y + h / 2 + 34 * u],
+                  fill=(30, 44, 105, 255), outline=(150, 170, 255, 255), width=max(1, int(2 * u)))
+        d.text((x + w / 2, y + h / 2 + 2 * u), "?", font=_font(52 * u), fill=(235, 240, 255, 255), anchor="mm")
+
+    if dim:
+        veil = Image.new("RGBA", size, (0, 0, 0, 0))
+        ImageDraw.Draw(veil).rounded_rectangle([x, y, x + w, y + h], radius=14 * u, fill=(0, 0, 0, 105))
+        layer.alpha_composite(veil)
+    if ring:
+        ImageDraw.Draw(layer).rounded_rectangle(
+            [x - 2 * u, y - 2 * u, x + w + 2 * u, y + h + 2 * u], radius=16 * u,
+            outline=ring + (255,), width=max(2, int(4 * u)))
+
+    canvas.alpha_composite(layer)
+
+
+def render_table(prev, cur, multiplier: float, state: str = "play") -> bytes:
+    W, H = IMG_W * SS, IMG_H * SS
+    canvas = Image.new("RGBA", (W, H), (0, 0, 0, 255))
+    d = ImageDraw.Draw(canvas)
+
+    # 綠色牌桌漸層
+    for yy in range(H):
+        t = yy / H
+        d.line([(0, yy), (W, yy)], fill=(int(24 - 12 * t), int(104 - 50 * t), int(72 - 32 * t), 255))
+    # 中央柔光
+    glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    ImageDraw.Draw(glow).ellipse([W * 0.15, H * 0.1, W * 0.85, H * 1.0], fill=(255, 255, 255, 26))
+    canvas.alpha_composite(glow.filter(ImageFilter.GaussianBlur(40 * SS)))
+    d = ImageDraw.Draw(canvas)
+    d.rounded_rectangle([6 * SS, 6 * SS, W - 6 * SS, H - 6 * SS], radius=18 * SS,
+                        outline=(255, 255, 255, 46), width=2 * SS)
+
+    # 左上品牌、右上倍率
+    d.text((22 * SS, 18 * SS), "HILO", font=_font(22 * SS), fill=(255, 255, 255, 150), anchor="lt")
+    tag = f"x{multiplier:.2f}"
+    f = _font(24 * SS)
+    tw = d.textlength(tag, font=f)
+    pad = 12 * SS
+    x1 = W - 22 * SS
+    d.rounded_rectangle([x1 - tw - 2 * pad, 12 * SS, x1, 12 * SS + 36 * SS], radius=18 * SS, fill=(0, 0, 0, 120))
+    d.text((x1 - pad, 12 * SS + 18 * SS), tag, font=f, fill=(255, 214, 102, 255), anchor="rm")
+
+    # 排版：[上一張] → [現在] → [下一張?]
+    gap = 40
+    slots = []
+    if prev:
+        slots.append(("prev", 0.8))
+    slots.append(("cur", 1.0))
+    if state in ("play", "win"):
+        slots.append(("next", 0.8))
+    total = sum(150 * s for _, s in slots) + gap * (len(slots) - 1)
+    x = (IMG_W - total) / 2
+    cy = IMG_H / 2 + 12
+
+    ring = _STATE_RGB.get(state, _STATE_RGB["play"])
+    for i, (kind, s) in enumerate(slots):
+        cw, ch = 150 * s, 210 * s
+        px, py = x * SS, (cy - ch / 2) * SS
+        if kind == "prev":
+            _paste_card(canvas, px, py, s, prev[0], prev[1], dim=True)
+        elif kind == "cur":
+            _paste_card(canvas, px, py, s, cur[0], cur[1], ring=ring)
+        else:
+            _paste_card(canvas, px, py, s, 0, "♠", face_up=False)
+        x += cw
+        if i < len(slots) - 1:  # 箭頭
+            ax, ay = (x + gap / 2) * SS, cy * SS
+            ImageDraw.Draw(canvas).line(
+                [(ax - 6 * SS, ay - 12 * SS), (ax + 6 * SS, ay), (ax - 6 * SS, ay + 12 * SS)],
+                fill=(255, 255, 255, 170), width=4 * SS, joint="curve")
+            x += gap
+
+    out = canvas.resize((IMG_W, IMG_H), Image.LANCZOS)
+    buf = BytesIO()
+    out.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+
+STATE_COLORS = {
+    "play": discord.Color.blurple(),
+    "win": discord.Color.green(),
+    "lose": discord.Color.red(),
+    "cash": discord.Color.gold(),
+    "timeout": discord.Color.light_grey(),
+}
+
+
+class HiloView(discord.ui.View):
+    def __init__(self, bot: EconomyBot, owner: discord.abc.User, bet: int):
+        super().__init__(timeout=120)
+        self.bot = bot
+        self.owner = owner
+        self.bet = bet
+        self.message: Optional[discord.Message] = None
+        self.finished = False
+        self.state = "play"
+
+        self.rank, self.suit = draw_card()
+        self.prev: Optional[tuple[int, str]] = None
+        self.multiplier = 1.0
+        self.streak = 0
+        self.history = [card_str(self.rank, self.suit)]
+        self.note = (
+            "猜下一張牌比現在的 **更高** 還是 **更低**？\n"
+            f"⚠️ 同點算輸　💥 每步 **{BUST_CHANCE * 100:.0f}%** 爆牌　"
+            f"🍀 每步 **{LUCKY_CHANCE * 100:.0f}%** 幸運命中（機率再小也會中）\n"
+            f"🔥 猜中機率小的那邊有 **冷門加碼**（最高 +{COLD_BONUS * 100:.0f}%）"
+        )
+        self.refresh_buttons()
+
+    @property
+    def payout(self) -> int:
+        return int(self.bet * self.multiplier)
+
+    # ---------- 畫面 ----------
+    def refresh_buttons(self):
+        higher_count = 13 - self.rank
+        lower_count = self.rank - 1
+
+        self.higher.disabled = self.finished or higher_count == 0
+        self.higher.label = (
+            f"更高 {win_prob(higher_count) * 100:.0f}% · {side_text(higher_count)}"
+            if higher_count else "更高 · 不可選"
+        )
+
+        self.lower.disabled = self.finished or lower_count == 0
+        self.lower.label = (
+            f"更低 {win_prob(lower_count) * 100:.0f}% · {side_text(lower_count)}"
+            if lower_count else "更低 · 不可選"
+        )
+
+        self.cashout.disabled = self.finished or self.streak == 0
+        self.cashout.label = f"提現 {self.payout:,}" if self.streak else "提現（先猜一次）"
+
+    def make_embed(self) -> discord.Embed:
+        higher_count = 13 - self.rank
+        lower_count = self.rank - 1
+
+        embed = discord.Embed(description=self.note, color=STATE_COLORS[self.state])
+        embed.set_author(name=f"{self.owner.display_name} 的 Hilo 牌桌", icon_url=self.owner.display_avatar.url)
+        embed.add_field(name="💵 下注", value=f"**{fmt(self.bet)}**")
+        embed.add_field(name="✖️ 倍率", value=f"**x{self.multiplier:.2f}**")
+        embed.add_field(name="💰 可提現", value=f"**{fmt(self.payout)}**")
+
+        if not self.finished:
+            odds = "\n".join([
+                prob_line("▲ 更高", win_prob(higher_count), side_text(higher_count) if higher_count else "不可選"),
+                prob_line("▼ 更低", win_prob(lower_count), side_text(lower_count) if lower_count else "不可選"),
+                f"💥 爆牌 {BUST_CHANCE * 100:.0f}% · 🍀 幸運 {LUCKY_CHANCE * 100:.0f}% · 同點算輸",
+            ])
+            embed.add_field(name="📊 下一張的勝率（已含爆牌與幸運）", value=f"```\n{odds}\n```", inline=False)
+
+        embed.set_image(url="attachment://hilo.png")
+        path = " → ".join(self.history[-6:])
+        embed.set_footer(text=f"🔥 連勝 {self.streak}　🎴 {path}")
+        return embed
+
+    async def render(self) -> tuple[discord.Embed, discord.File]:
+        embed = self.make_embed()
+        data = await asyncio.to_thread(
+            render_table, self.prev, (self.rank, self.suit), self.multiplier, self.state
+        )
+        return embed, discord.File(BytesIO(data), filename="hilo.png")
+
+    def end_game(self, state: str):
+        self.finished = True
+        self.state = state
+        self.bot.active_hilo.discard(self.owner.id)
+        self.refresh_buttons()
+        self.stop()
+
+    # ---------- 互動 ----------
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner.id:
+            await interaction.response.send_message("❌ 這不是你的遊戲，用 `/hilo` 開一局吧！", ephemeral=True)
+            return False
+        return True
+
+    async def guess(self, interaction: discord.Interaction, direction: str):
+        if self.finished:
+            return await interaction.response.defer()
+
+        old = self.rank
+        self.prev = (self.rank, self.suit)
+        count = (13 - old) if direction == "high" else (old - 1)
+
+        # 爆牌：不管猜哪邊，都會抽到「猜錯」的牌
+        # 幸運：不管猜的那邊機率多小，都會抽到「猜對」的牌
+        roll = random.random()
+        busted = roll < BUST_CHANCE
+        lucky = (not busted) and roll < BUST_CHANCE + LUCKY_CHANCE
+        if busted:
+            new_rank = random.randint(1, old) if direction == "high" else random.randint(old, 13)
+            new_suit = random.choice(SUITS)
+        elif lucky:
+            new_rank = random.randint(old + 1, 13) if direction == "high" else random.randint(1, old - 1)
+            new_suit = random.choice(SUITS)
+        else:
+            new_rank, new_suit = draw_card()
+
+        self.rank, self.suit = new_rank, new_suit
+        self.history.append(card_str(new_rank, new_suit))
+
+        won = (new_rank > old) if direction == "high" else (new_rank < old)
+        if won:
+            self.multiplier *= step_multiplier(count)
+            self.streak += 1
+            self.state = "win"
+            head = "🍀 **幸運命中！**" if lucky else "✅ **猜對了！**"
+            bonus = cold_bonus(count)
+            if bonus > 1.005:
+                head += f" 🔥 **冷門加碼 +{(bonus - 1) * 100:.0f}%**"
+            self.note = f"{head}\n可提現 **{fmt(self.payout)}**，要繼續還是收手？"
+        else:
+            if busted:
+                reason = "💥 **爆牌！**"
+            elif new_rank == old:
+                reason = "🟰 **數字一樣，同點算輸！**"
+            else:
+                reason = "❌ **猜錯了！**"
+            self.end_game("lose")
+            bal = await self.bot.db.get_balance(self.owner.id)
+            self.note = f"{reason} 你輸掉了 **{fmt(self.bet)}**\n目前餘額：**{fmt(bal)}**"
+        if won:
+            self.refresh_buttons()
+
+        embed, file = await self.render()
+        await interaction.response.edit_message(embed=embed, attachments=[file], view=self)
+
+    @discord.ui.button(label="更高", emoji="🔼", style=discord.ButtonStyle.primary, row=0)
+    async def higher(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.guess(interaction, "high")
+
+    @discord.ui.button(label="更低", emoji="🔽", style=discord.ButtonStyle.danger, row=0)
+    async def lower(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.guess(interaction, "low")
+
+    @discord.ui.button(label="提現", emoji="💰", style=discord.ButtonStyle.success, row=1)
+    async def cashout(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self.finished:
+            return await interaction.response.defer()
+        payout = self.payout
+        self.end_game("cash")  # 先標記結束，避免連點重複領錢
+        bal = await self.bot.db.add_balance(self.owner.id, payout)
+        self.note = f"💰 **提現成功！** 獲得 **{fmt(payout)}**（淨賺 {fmt(payout - self.bet)}）\n目前餘額：**{fmt(bal)}**"
+        embed, file = await self.render()
+        await interaction.response.edit_message(embed=embed, attachments=[file], view=self)
+
+    async def on_timeout(self):
+        if self.finished:
+            return
+        payout = self.payout  # 沒猜過就是退回本金；有連勝就是自動提現
+        had_streak = self.streak > 0
+        self.end_game("timeout")
+        bal = await self.bot.db.add_balance(self.owner.id, payout)
+        what = f"已自動提現 {fmt(payout)}" if had_streak else f"已退回賭注 {fmt(payout)}"
+        self.note = f"⏰ **操作逾時，{what}**\n目前餘額：**{fmt(bal)}**"
+        if self.message:
+            try:
+                embed, file = await self.render()
+                await self.message.edit(embed=embed, attachments=[file], view=self)
+            except discord.HTTPException:
+                pass
+
+
+class HiloCog(commands.Cog):
+    def __init__(self, bot: EconomyBot):
+        self.bot = bot
+
+    @app_commands.command(name="hilo", description="玩 Hilo 高低牌，連續猜對倍率會越滾越高！")
+    @app_commands.describe(bet="下注金額")
+    async def hilo(self, interaction: discord.Interaction, bet: app_commands.Range[int, MIN_BET, MAX_BET]):
+        if interaction.user.id in self.bot.active_hilo:
+            return await interaction.response.send_message("❌ 你已經有一局進行中了", ephemeral=True)
+        if not await self.bot.db.try_spend(interaction.user.id, bet):
+            bal = await self.bot.db.get_balance(interaction.user.id)
+            return await interaction.response.send_message(
+                f"❌ 餘額不足！你只有 **{fmt(bal)}**（可用 `/daily`、`/hourly` 領錢）", ephemeral=True
+            )
+
+        self.bot.active_hilo.add(interaction.user.id)
+        view = HiloView(self.bot, interaction.user, bet)
+        try:
+            embed, file = await view.render()
+        except Exception:
+            traceback.print_exc()
+            self.bot.active_hilo.discard(interaction.user.id)
+            await self.bot.db.add_balance(interaction.user.id, bet)
+            return await interaction.response.send_message("⚠️ 牌桌產生失敗，已退回你的賭注", ephemeral=True)
+
+        await interaction.response.send_message(embed=embed, file=file, view=view)
+        view.message = await interaction.original_response()
+
+
+# =====================================================
+# 語音掛時數
+# =====================================================
+class VoiceHang(commands.Cog):
+    def __init__(self, bot: EconomyBot):
+        self.bot = bot
+
+    async def cog_load(self):
+        self.voice_loop.start()
+
+    async def cog_unload(self):
+        self.voice_loop.cancel()
+
+    @tasks.loop(seconds=60)
+    async def voice_loop(self):
+        """每分鐘：檢查是否仍在語音（掉線就自動重連）並累計掛機時數。"""
+        for guild_id, channel_id in await self.bot.db.get_voice_channels():
+            guild = self.bot.get_guild(guild_id)
+            if guild is None:
+                continue
+            vc = guild.voice_client
+            if vc is None or not vc.is_connected():
+                channel = guild.get_channel(channel_id)
+                if channel is None:
+                    continue
+                try:
+                    if vc is not None:
+                        await vc.disconnect(force=True)
+                    await channel.connect(self_deaf=True)
+                except Exception as e:
+                    print(f"[語音] 重連 {guild.name} 失敗：{e}")
+                continue
+            await self.bot.db.add_voice_seconds(guild_id, 60)
+
+    @voice_loop.before_loop
+    async def before_voice_loop(self):
+        await self.bot.wait_until_ready()
+
+    @voice_loop.error
+    async def voice_loop_error(self, error: Exception):
+        traceback.print_exception(type(error), error, error.__traceback__)
+
+    @app_commands.command(name="join", description="【管理員】讓機器人進語音頻道掛時數")
+    @app_commands.describe(channel="要加入的語音頻道（不填就加入你目前所在的頻道）")
+    @app_commands.guild_only()
+    @admin_only()
+    async def join(self, interaction: discord.Interaction, channel: Optional[discord.VoiceChannel] = None):
+        if channel is None:
+            voice = getattr(interaction.user, "voice", None)
+            if voice is None or voice.channel is None:
+                return await interaction.response.send_message(
+                    "❌ 請先進入一個語音頻道，或用 `channel` 參數指定頻道", ephemeral=True
+                )
+            channel = voice.channel
+
+        await interaction.response.defer(ephemeral=True)
+        try:
+            vc = interaction.guild.voice_client
+            if vc is not None and vc.is_connected():
+                await vc.move_to(channel)
+            else:
+                if vc is not None:
+                    await vc.disconnect(force=True)
+                await channel.connect(self_deaf=True)
+        except Exception as e:
+            return await interaction.followup.send(f"❌ 加入失敗：`{e}`", ephemeral=True)
+
+        await self.bot.db.set_voice_channel(interaction.guild.id, channel.id)
+        await interaction.followup.send(
+            f"🎧 已加入 {channel.mention} 開始掛時數！\n掉線或重啟後會自動回來。", ephemeral=True
+        )
+
+    @app_commands.command(name="leave", description="【管理員】讓機器人離開語音頻道")
+    @app_commands.guild_only()
+    @admin_only()
+    async def leave(self, interaction: discord.Interaction):
+        await self.bot.db.remove_voice_channel(interaction.guild.id)
+        vc = interaction.guild.voice_client
+        if vc is not None:
+            await vc.disconnect(force=True)
+        await interaction.response.send_message("👋 已離開語音頻道", ephemeral=True)
+
+    @app_commands.command(name="voicetime", description="查看機器人在語音掛了多久")
+    @app_commands.guild_only()
+    async def voicetime(self, interaction: discord.Interaction):
+        seconds = await self.bot.db.get_voice_seconds(interaction.guild.id)
+        vc = interaction.guild.voice_client
+        status = f"🟢 目前在 {vc.channel.mention}" if vc and vc.is_connected() else "🔴 目前不在語音中"
+        hours = seconds / 3600
+        embed = discord.Embed(title="🎧 語音掛機時數", color=discord.Color.blurple())
+        embed.add_field(name="累計時數", value=f"**{hours:.1f}** 小時（{format_duration(seconds)}）", inline=False)
+        embed.add_field(name="狀態", value=status, inline=False)
+        await interaction.response.send_message(embed=embed)
+
+
+# =====================================================
+# 管理員設定（全部在 Discord 內操作）
+# =====================================================
+class AdminCog(commands.Cog):
+    def __init__(self, bot: EconomyBot):
+        self.bot = bot
+
+    @app_commands.command(name="addadmin", description="【擁有者/伺服器管理員】新增機器人管理員")
+    @app_commands.describe(member="要加入管理員名單的人")
+    @super_admin_only()
+    async def addadmin(self, interaction: discord.Interaction, member: discord.User):
+        if member.bot:
+            return await interaction.response.send_message("❌ 不能把機器人設為管理員", ephemeral=True)
+        await self.bot.db.add_admin(member.id)
+        await interaction.response.send_message(f"✅ 已將 {member.mention} 加入機器人管理員名單", ephemeral=True)
+
+    @app_commands.command(name="removeadmin", description="【擁有者/伺服器管理員】移除機器人管理員")
+    @app_commands.describe(member="要移除的人")
+    @super_admin_only()
+    async def removeadmin(self, interaction: discord.Interaction, member: discord.User):
+        await self.bot.db.remove_admin(member.id)
+        await interaction.response.send_message(f"🗑️ 已將 {member.mention} 從管理員名單移除", ephemeral=True)
+
+    @app_commands.command(name="admins", description="【管理員】查看機器人管理員名單")
+    @admin_only()
+    async def admins(self, interaction: discord.Interaction):
+        ids = await self.bot.db.list_admins()
+        body = "\n".join(f"• <@{i}>" for i in ids) if ids else "（名單是空的）"
+        embed = discord.Embed(
+            title="🛡️ 機器人管理員",
+            description=body + "\n\n另外，**機器人擁有者**與**有伺服器「管理員」權限的人**也一律可以使用管理指令。",
+            color=discord.Color.blurple(),
+        )
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @app_commands.command(name="sync", description="【管理員】重新同步斜線指令")
+    @admin_only()
+    async def sync(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        synced = await self.bot.tree.sync()
+        await interaction.followup.send(f"🔄 已同步 {len(synced)} 個指令（Discord 端可能需要幾秒～幾分鐘更新）", ephemeral=True)
+
+
+# =====================================================
+if __name__ == "__main__":
+    if not TOKEN:
+        raise SystemExit("❌ 找不到 DISCORD_TOKEN，請在 Railway 的 Variables 設定機器人 Token")
+    EconomyBot().run(TOKEN)

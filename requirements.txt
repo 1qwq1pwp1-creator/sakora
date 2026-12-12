@@ -1,2 +1,3 @@
 discord.py[voice]
 aiosqlite
+Pillow>=10.1

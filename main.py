@@ -394,7 +394,8 @@ class Economy(commands.Cog):
 # Hilo 高低牌（按鈕介面）
 # =====================================================
 RANKS = ["A", "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K"]
-SUITS = ["♠️", "♥️", "♦️", "♣️"]
+SUITS = ["♠", "♥", "♦", "♣"]
+SUIT_EMOJI = {"♠": "♠️", "♥": "♥️", "♦": "♦️", "♣": "♣️"}
 
 
 def draw_card() -> tuple[int, str]:
@@ -402,7 +403,46 @@ def draw_card() -> tuple[int, str]:
 
 
 def card_str(rank: int, suit: str) -> str:
-    return f"{suit}{RANKS[rank - 1]}"
+    """一行文字版（牌路用）"""
+    return f"{SUIT_EMOJI[suit]}{RANKS[rank - 1]}"
+
+
+def card_lines(rank: int, suit: str) -> list[str]:
+    """撲克牌圖案（共 7 行）"""
+    r = RANKS[rank - 1]
+    return [
+        "╭─────────╮",
+        f"│ {r:<7} │",
+        "│         │",
+        f"│    {suit}\ufe0e    │",
+        "│         │",
+        f"│ {r:>7} │",
+        "╰─────────╯",
+    ]
+
+
+def back_lines() -> list[str]:
+    """牌背（第一回合還沒有上一張牌時顯示）"""
+    return ["╭─────────╮"] + ["│▒▒▒▒▒▒▒▒▒│"] * 5 + ["╰─────────╯"]
+
+
+def render_cards(prev: Optional[tuple[int, str]], cur: tuple[int, str]) -> str:
+    left = card_lines(*prev) if prev else back_lines()
+    right = card_lines(*cur)
+    rows = []
+    for i, (l, r) in enumerate(zip(left, right)):
+        rows.append(l + ("  →  " if i == 3 else "     ") + r)
+    return "\n".join(rows)
+
+
+def prob_bar(p: float, width: int = 10) -> str:
+    filled = round(p * width)
+    return "█" * filled + "░" * (width - filled)
+
+
+def prob_line(label: str, count: int, tail: str) -> str:
+    p = count / 13
+    return f"{label}  {prob_bar(p)} {p * 100:5.1f}%  {tail}"
 
 
 def step_multiplier(winning_count: int) -> float:
@@ -420,10 +460,11 @@ class HiloView(discord.ui.View):
         self.finished = False
 
         self.rank, self.suit = draw_card()
+        self.prev: Optional[tuple[int, str]] = None
         self.multiplier = 1.0
         self.streak = 0
         self.history = [card_str(self.rank, self.suit)]
-        self.note = "猜猜下一張牌會比現在的**更高**還是**更低**？\n平手＝重抽，不算輸贏。"
+        self.note = "猜猜下一張牌會比現在的**更高**還是**更低**？\n⚠️ 數字一樣算**輸**！"
         self.refresh_buttons()
 
     @property
@@ -436,23 +477,43 @@ class HiloView(discord.ui.View):
         lower_count = self.rank - 1
 
         self.higher.disabled = self.finished or higher_count == 0
-        self.higher.label = f"更高 ▲ x{step_multiplier(higher_count):.2f}" if higher_count else "更高 ▲"
+        self.higher.label = (
+            f"更高 {higher_count / 13 * 100:.0f}% · x{step_multiplier(higher_count):.2f}"
+            if higher_count else "更高 · 不可選"
+        )
 
         self.lower.disabled = self.finished or lower_count == 0
-        self.lower.label = f"更低 ▼ x{step_multiplier(lower_count):.2f}" if lower_count else "更低 ▼"
+        self.lower.label = (
+            f"更低 {lower_count / 13 * 100:.0f}% · x{step_multiplier(lower_count):.2f}"
+            if lower_count else "更低 · 不可選"
+        )
 
         self.cashout.disabled = self.finished or self.streak == 0
-        self.cashout.label = f"提現 {self.payout:,}" if self.streak else "提現"
+        self.cashout.label = f"提現 {self.payout:,}" if self.streak else "提現（先猜一次）"
 
     def make_embed(self, color: discord.Color = discord.Color.blurple()) -> discord.Embed:
-        embed = discord.Embed(title="🃏 Hilo 高低牌", description=self.note, color=color)
-        embed.add_field(name="目前的牌", value=f"## {card_str(self.rank, self.suit)}", inline=False)
-        embed.add_field(name="下注", value=fmt(self.bet))
-        embed.add_field(name="目前倍率", value=f"x{self.multiplier:.2f}")
-        embed.add_field(name="可提現", value=fmt(self.payout))
-        embed.add_field(name="連勝", value=str(self.streak))
-        embed.add_field(name="牌路", value=" → ".join(self.history[-8:]), inline=False)
-        embed.set_footer(text=f"玩家：{self.owner.display_name}")
+        higher_count = 13 - self.rank
+        lower_count = self.rank - 1
+
+        embed = discord.Embed(title="🃏  HILO 高低牌", color=color)
+        embed.set_author(name=f"{self.owner.display_name} 的牌桌", icon_url=self.owner.display_avatar.url)
+
+        cards = render_cards(self.prev, (self.rank, self.suit))
+        embed.description = f"{self.note}\n```\n{cards}\n```"
+
+        odds = "\n".join([
+            prob_line("▲ 更高", higher_count, f"x{step_multiplier(higher_count):.2f}" if higher_count else "不可選"),
+            prob_line("▼ 更低", lower_count, f"x{step_multiplier(lower_count):.2f}" if lower_count else "不可選"),
+            prob_line("● 平手", 1, "算輸"),
+        ])
+        embed.add_field(name="📊 下一張牌的機率", value=f"```\n{odds}\n```", inline=False)
+
+        embed.add_field(name="💵 下注", value=fmt(self.bet))
+        embed.add_field(name="✖️ 目前倍率", value=f"x{self.multiplier:.2f}")
+        embed.add_field(name="💰 可提現", value=fmt(self.payout))
+        embed.add_field(name="🔥 連勝", value=str(self.streak))
+        embed.add_field(name="🎴 牌路", value=" → ".join(self.history[-8:]), inline=False)
+        embed.set_footer(text="按鈕上的 % 是猜中機率，x 是這一步的倍率")
         return embed
 
     def end_game(self):
@@ -473,23 +534,24 @@ class HiloView(discord.ui.View):
             return await interaction.response.defer()
 
         old = self.rank
+        self.prev = (self.rank, self.suit)
         count = (13 - old) if direction == "high" else (old - 1)
         new_rank, new_suit = draw_card()
         self.rank, self.suit = new_rank, new_suit
         self.history.append(card_str(new_rank, new_suit))
 
-        if new_rank == old:
-            self.note = "🤝 **平手！** 重新抽牌，繼續猜。"
-            color = discord.Color.yellow()
-        elif (direction == "high") == (new_rank > old):
+        won = (new_rank > old) if direction == "high" else (new_rank < old)
+        if won:
             self.multiplier *= step_multiplier(count)
             self.streak += 1
             self.note = f"✅ **猜對了！** 目前可提現 **{fmt(self.payout)}**，要繼續還是收手？"
             color = discord.Color.green()
         else:
+            tie = new_rank == old
             self.end_game()
             bal = await self.bot.db.get_balance(self.owner.id)
-            self.note = f"💥 **猜錯了！** 你輸掉了 **{fmt(self.bet)}**\n目前餘額：**{fmt(bal)}**"
+            reason = "🟰 **數字一樣，平手算輸！**" if tie else "💥 **猜錯了！**"
+            self.note = f"{reason} 你輸掉了 **{fmt(self.bet)}**\n目前餘額：**{fmt(bal)}**"
             return await interaction.response.edit_message(
                 embed=self.make_embed(discord.Color.red()), view=self
             )
@@ -497,15 +559,15 @@ class HiloView(discord.ui.View):
         self.refresh_buttons()
         await interaction.response.edit_message(embed=self.make_embed(color), view=self)
 
-    @discord.ui.button(label="更高 ▲", style=discord.ButtonStyle.primary, row=0)
+    @discord.ui.button(label="更高", emoji="🔼", style=discord.ButtonStyle.primary, row=0)
     async def higher(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self.guess(interaction, "high")
 
-    @discord.ui.button(label="更低 ▼", style=discord.ButtonStyle.primary, row=0)
+    @discord.ui.button(label="更低", emoji="🔽", style=discord.ButtonStyle.danger, row=0)
     async def lower(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self.guess(interaction, "low")
 
-    @discord.ui.button(label="提現", style=discord.ButtonStyle.success, row=1)
+    @discord.ui.button(label="提現", emoji="💰", style=discord.ButtonStyle.success, row=1)
     async def cashout(self, interaction: discord.Interaction, button: discord.ui.Button):
         if self.finished:
             return await interaction.response.defer()

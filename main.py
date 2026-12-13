@@ -28,7 +28,9 @@ except ImportError:  # Windows
 # 設定（都可以在 Railway 的 Variables 裡覆蓋）
 # =====================================================
 TOKEN = os.getenv("DISCORD_TOKEN")
-DB_PATH = os.getenv("DB_PATH", "data/bot.db")
+_VOLUME = os.getenv("RAILWAY_VOLUME_MOUNT_PATH")  # Railway 掛上 Volume 時會自動提供
+DB_PATH = os.getenv("DB_PATH") or (os.path.join(_VOLUME, "bot.db") if _VOLUME else "data/bot.db")
+ON_RAILWAY = bool(os.getenv("RAILWAY_PROJECT_ID") or os.getenv("RAILWAY_ENVIRONMENT_NAME"))
 
 START_BALANCE = int(os.getenv("START_BALANCE", "1000"))  # 新玩家初始金錢
 DAILY_AMOUNT = int(os.getenv("DAILY_AMOUNT", "10000"))   # 每日獎勵
@@ -54,6 +56,15 @@ HOUR = 3600
 
 def fmt(n: int) -> str:
     return f"{CURRENCY} {n:,}"
+
+
+def db_status() -> tuple[bool, str]:
+    """資料庫會不會在重新部署後保留。"""
+    if _VOLUME and os.path.abspath(DB_PATH).startswith(os.path.abspath(_VOLUME)):
+        return True, f"✅ 永久儲存（Volume：{_VOLUME}）"
+    if ON_RAILWAY:
+        return False, "⚠️ 資料庫沒有放在 Volume 裡，重新部署會清空金錢與領取紀錄！"
+    return True, "💻 本機執行（資料存在本機檔案）"
 
 
 # 誰算管理員？（不需要設定任何環境變數）
@@ -277,7 +288,11 @@ class EconomyBot(commands.Bot):
         self.joker_players: dict[int, "JokerGame"] = {}  # 玩家 ID → 牌局
 
     async def setup_hook(self):
+        existed = os.path.exists(DB_PATH)
         await self.db.connect()
+        ok_db, db_text = db_status()
+        print(f"💾 資料庫：{DB_PATH}（{'沿用既有檔案' if existed else '新建檔案'}）｜{db_text}")
+        print(f"🎁 領錢設定：每日 {DAILY_AMOUNT:,}／每小時 {HOURLY_AMOUNT:,}／新玩家起始 {START_BALANCE:,}")
         refunded = await self.db.refund_stale_stakes()  # 上次重啟時還沒結算的多人牌局，全額退款
         if refunded:
             print(f"♻️ 已退還 {refunded} 筆未結算的牌局下注")
@@ -351,6 +366,11 @@ class General(commands.Cog):
             mem_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
             embed.add_field(name="記憶體使用", value=f"{mem_mb:.0f} MB")
         embed.add_field(name="版本", value=f"Python {platform.python_version()}\ndiscord.py {discord.__version__}")
+        embed.add_field(name="🎁 領錢設定", value=f"每日 {fmt(DAILY_AMOUNT)}\n每小時 {fmt(HOURLY_AMOUNT)}")
+        ok_db, db_text = db_status()
+        embed.add_field(name="💾 資料庫", value=db_text, inline=False)
+        if not ok_db:
+            embed.color = discord.Color.orange()
         await interaction.edit_original_response(content=None, embed=embed)
 
 
@@ -775,36 +795,54 @@ def _to_png(canvas, width: int, height: int) -> bytes:
     return buf.getvalue()
 
 
+def _fan_rows(n: int, per_row: int = 12):
+    """牌太多時分成多排，每排最多 per_row 張。回傳 [(起, 迄), ...]"""
+    rows = max(1, math.ceil(n / per_row))
+    size = math.ceil(n / rows)
+    return [(i * size, min(n, (i + 1) * size)) for i in range(rows)]
+
+
 def render_backs(n: int) -> bytes:
-    """被抽牌的人的手牌（牌背朝上、標上號碼，對應下面的按鈕）"""
+    """被抽牌的人的手牌（牌背朝上、標上號碼，對應下面的按鈕 / 選單）"""
     if Image is None:
         raise RuntimeError("Pillow 未安裝，無法產生牌桌圖片")
     n = max(1, n)
-    W, H, scale = 640, 250, 0.8
+    groups = _fan_rows(n)
+    W = 640
+    scale = 0.8 if len(groups) == 1 else 0.7
     cw, ch = 150 * scale, 210 * scale
-    step = 0 if n == 1 else min(cw + 14, (W - 48 - cw) / (n - 1))
-    x0 = (W - (cw + step * (n - 1))) / 2
-    y0 = (H - ch) / 2
+    row_gap = ch * 0.66
+    H = int(max(224, 40 + ch + (len(groups) - 1) * row_gap))
     canvas = _felt(W, H)
-    for i in range(n):
-        _paste_card(canvas, (x0 + i * step) * SS, y0 * SS, scale, 0, "♠", face_up=False, badge=i + 1)
+    y_start = (H - (ch + (len(groups) - 1) * row_gap)) / 2
+    for r, (a, b) in enumerate(groups):
+        cnt = b - a
+        step = 0 if cnt == 1 else min(cw + 14, (W - 48 - cw) / (cnt - 1))
+        x0 = (W - (cw + step * (cnt - 1))) / 2
+        for k in range(cnt):
+            _paste_card(canvas, (x0 + k * step) * SS, (y_start + r * row_gap) * SS, scale, 0, "♠",
+                        face_up=False, badge=a + k + 1)
     return _to_png(canvas, W, H)
 
 
 def render_hand(cards) -> bytes:
-    """自己的手牌（正面朝上，鬼牌會有金色外框）"""
+    """自己的手牌（正面朝上，鬼牌會有金色外框；超過 12 張會分成多排）"""
     if Image is None:
         raise RuntimeError("Pillow 未安裝，無法產生牌桌圖片")
     n = max(1, len(cards))
-    scale = 0.72
+    groups = _fan_rows(n)
+    scale = 0.72 if len(groups) == 1 else 0.66
     cw, ch = 150 * scale, 210 * scale
     step = 0 if n == 1 else 50
-    W = int(max(360, 48 + cw + step * (n - 1)))
-    H = int(ch + 60)
+    widest = max(b - a for a, b in groups)
+    row_gap = ch * 0.66
+    W = int(max(360, 48 + cw + step * (widest - 1)))
+    H = int(60 + ch + (len(groups) - 1) * row_gap)
     canvas = _felt(W, H)
-    for i, (rank, suit) in enumerate(cards):
-        _paste_card(canvas, (24 + i * step) * SS, 30 * SS, scale, rank, suit,
-                    ring=(255, 214, 102) if rank == 0 else None)
+    for r, (a, b) in enumerate(groups):
+        for k, (rank, suit) in enumerate(cards[a:b]):
+            _paste_card(canvas, (24 + k * step) * SS, (30 + r * row_gap) * SS, scale, rank, suit,
+                        ring=(255, 214, 102) if rank == 0 else None)
     return _to_png(canvas, W, H)
 
 
@@ -1100,12 +1138,22 @@ class HiloCog(commands.Cog):
 
 
 # =====================================================
-# 抽鬼牌（多人）
+# 抽鬼牌（多人 + 電腦）
 # =====================================================
 JOKER_MIN_PLAYERS = max(2, int(os.getenv("JOKER_MIN_PLAYERS", "2")))
 JOKER_MAX_PLAYERS = max(JOKER_MIN_PLAYERS, min(int(os.getenv("JOKER_MAX_PLAYERS", "6")), 8))
 JOKER_TURN_SECONDS = max(10, int(os.getenv("JOKER_TURN_SECONDS", "45")))
 JOKER_LOBBY_SECONDS = max(30, int(os.getenv("JOKER_LOBBY_SECONDS", "180")))
+
+# 電腦等級：(名稱, 抽牌時感覺到鬼牌的機率)
+# 盲抽沒有「選擇」可言，所以強度 = 抽牌時「直覺」避開鬼牌的機率；越強的電腦越容易讓你抱到鬼牌，
+# 所以贏它的系統獎金也越高（見 JokerGame.system_bonus）。
+BOT_LEVELS = {
+    "easy": ("簡單", 0.00),
+    "normal": ("一般", 0.30),
+    "hard": ("困難", 0.60),
+}
+BOT_DELAY = (1.2, 2.4)  # 電腦出牌前的「思考」秒數
 
 Card = tuple[int, str]  # (點數 1~13, 花色)；鬼牌是 (0, "J")
 JOKER_CARD: Card = (0, "J")
@@ -1118,28 +1166,53 @@ def new_deck() -> list[Card]:
 
 
 def sort_hand(hand: list[Card]) -> list[Card]:
-    return sorted(hand, key=lambda c: (c[0] == 0, c[0]))
+    return sorted(hand, key=lambda c: (c[0] == 0, c[0], c[1]))
 
 
 def card_label(card: Card) -> str:
     return "🃏鬼牌" if card[0] == 0 else f"{SUIT_EMOJI[card[1]]}{RANKS[card[0] - 1]}"
 
 
-def discard_pairs(hand: list[Card]) -> tuple[list[Card], list[int]]:
-    """把手牌裡成對（同點數）的牌丟掉。回傳 (剩下的牌, 被丟掉的點數)。鬼牌永遠不會成對。"""
-    by_rank: dict[int, list[Card]] = {}
+def pair_key(card: Card):
+    """同點數且同顏色（紅 ♥♦ / 黑 ♠♣）才算一對；鬼牌不能成對。"""
+    if card[0] == 0:
+        return None
+    return (card[0], 0 if card[1] in "♠♣" else 1)
+
+
+def discard_pairs(hand: list[Card]) -> tuple[list[Card], list[Card]]:
+    """把手牌裡成對的牌丟掉。回傳 (剩下的牌, 被丟掉的牌)。"""
+    by_key: dict = {}
     for c in hand:
-        by_rank.setdefault(c[0], []).append(c)
+        by_key.setdefault(pair_key(c), []).append(c)
     keep: list[Card] = []
-    dropped: list[int] = []
-    for rank, cards in by_rank.items():
-        if rank == 0:
+    dropped: list[Card] = []
+    for key, cards in by_key.items():
+        if key is None:
             keep.extend(cards)
             continue
-        dropped += [rank] * (len(cards) // 2)
+        pairs = len(cards) // 2
+        dropped += cards[: pairs * 2]
         if len(cards) % 2:
             keep.append(cards[-1])
     return keep, dropped
+
+
+def bot_pick_position(level: str, hand: list[Card]) -> int:
+    """電腦抽牌：有機率『感覺』到鬼牌在哪，就避開它；其餘情況純隨機。"""
+    sense = BOT_LEVELS[level][1]
+    joker_idx = next((i for i, c in enumerate(hand) if c[0] == 0), None)
+    if joker_idx is not None and len(hand) > 1 and random.random() < sense:
+        return random.choice([i for i in range(len(hand)) if i != joker_idx])
+    return random.randrange(len(hand))
+
+
+class BotPlayer:
+    def __init__(self, bid: int, level: str, number: int):
+        self.id = bid
+        self.level = level
+        self.name = f"電腦{number}（{BOT_LEVELS[level][0]}）"
+        self.display_name = self.name
 
 
 class JokerGame:
@@ -1148,7 +1221,9 @@ class JokerGame:
         self.channel = channel
         self.host = host
         self.ante = ante
-        self.players: dict[int, discord.abc.User] = {host.id: host}  # 加入順序
+        self.players: dict[int, discord.abc.User] = {host.id: host}  # 真人（加入順序）
+        self.bots: dict[int, BotPlayer] = {}                          # 電腦（id 為負數）
+        self._bot_seq = 0
         self.order: list[int] = []
         self.hands: dict[int, list[Card]] = {}
         self.state = "lobby"  # lobby / playing / finished / cancelled
@@ -1163,23 +1238,59 @@ class JokerGame:
         self.log: list[str] = []
         self.out: list[int] = []  # 脫身順序
         self.afk: dict[int, int] = {}
+        self.hand_dm: dict[int, discord.Message] = {}
+        self.dm_failed: set[int] = set()
+        self._dm_locks: dict[int, asyncio.Lock] = {}
+        self._tasks: set[asyncio.Task] = set()
+
+    # ---------- 座位 / 名稱 / 下注 ----------
+    def seat_count(self) -> int:
+        return len(self.players) + len(self.bots)
+
+    def who(self, uid: int) -> str:
+        return f"<@{uid}>" if uid > 0 else f"🤖**{self.bots[uid].name}**"
 
     @property
     def pot(self) -> int:
+        """真人下注湊成的獎池（電腦不下注）"""
         return self.ante * len(self.players)
+
+    def system_bonus(self) -> int:
+        """單人挑戰電腦時，沒輸的話可以拿到的系統獎金（多位真人同場時沒有，錢只在真人之間流動）。
+        依「真人輸牌的機率 q」計算，讓長期期望報酬約 -5%（電腦越強 q 越高，獎金就越高）：
+        q ≈ (1/座位數) × (1 + c × 電腦平均的「感覺鬼牌機率」)；獎金 = 下注 × (q − 0.05) / (1 − q)。"""
+        n = self.seat_count()
+        if len(self.players) != 1 or not self.bots or n < 2:
+            return 0
+        sense = sum(BOT_LEVELS[b.level][1] for b in self.bots.values()) / (n - 1)
+        c = 0.81 if n == 2 else 0.65  # 用模擬校準的係數
+        q = (1 / n) * (1 + c * sense)
+        return max(0, int(self.ante * (q - 0.05) / (1 - q)))
+
+    def _bg(self, coro):
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
 
     # ---------- 大廳 ----------
     def lobby_embed(self) -> discord.Embed:
         lines = [f"{'👑' if uid == self.host.id else '🙋'} <@{uid}>" for uid in self.players]
+        lines += [f"🤖 **{b.name}**" for b in self.bots.values()]
         embed = discord.Embed(title="🃏 抽鬼牌 · 招募中", color=discord.Color.blurple())
+        bonus = self.system_bonus()
+        bonus_text = f"\n🎁 **贏電腦的系統獎金：沒輸的真人每人 +{fmt(bonus)}**（輸了照扣下注）" if bonus else ""
         embed.description = (
-            f"每人下注 **{fmt(self.ante)}**，目前獎池 **{fmt(self.pot)}**\n"
-            "📜 **規則**：發牌後先把成對的牌丟掉，之後輪流從下一位玩家的手牌**盲抽一張**，"
-            "湊成對就丟掉，手牌清空就脫身。**最後抱著 🃏 鬼牌的人輸掉下注，其他人平分獎池。**"
+            f"每位真人下注 **{fmt(self.ante)}**，目前獎池 **{fmt(self.pot)}**{bonus_text}\n"
+            "📜 **規則**：發牌後先把成對的牌丟掉（**同點數且同顏色**才算一對，紅 ♥♦／黑 ♠♣），"
+            "之後輪流從下一位的手牌**盲抽一張**，湊成對就丟掉，手牌清空就脫身。"
+            "**最後抱著 🃏 鬼牌的人輸掉下注，其他人平分獎池。**\n"
+            "🤖 房主可以加入電腦：簡單＝純運氣、一般＝30% 機率感覺到鬼牌、困難＝60%。"
+            "電腦不下注。**只有你一位真人時**，沒輸就能拿系統獎金，電腦越強獎金越高；多位真人同場時電腦只是陪玩。\n"
+            "📩 開局後每個人的手牌會自動私訊給你（請開放伺服器成員私訊），之後每回合自動更新。"
         )
-        embed.add_field(name=f"玩家（{len(self.players)}/{JOKER_MAX_PLAYERS}）", value="\n".join(lines), inline=False)
+        embed.add_field(name=f"玩家（{self.seat_count()}/{JOKER_MAX_PLAYERS}）", value="\n".join(lines), inline=False)
         embed.set_footer(
-            text=f"需要 {JOKER_MIN_PLAYERS}～{JOKER_MAX_PLAYERS} 人・房主按「開始」・{JOKER_LOBBY_SECONDS} 秒內沒開始會自動取消並退款"
+            text=f"需要 {JOKER_MIN_PLAYERS}～{JOKER_MAX_PLAYERS} 位（含電腦）・房主按「開始」・{JOKER_LOBBY_SECONDS} 秒內沒開始會自動取消並退款"
         )
         return embed
 
@@ -1189,8 +1300,8 @@ class JokerGame:
             return "你已經在這場牌局裡了"
         if user.id in self.bot.joker_players:
             return "你正在另一場抽鬼牌裡"
-        if len(self.players) >= JOKER_MAX_PLAYERS:
-            return "人數已滿"
+        if self.seat_count() >= JOKER_MAX_PLAYERS:
+            return "位子已滿"
         if not await self.bot.db.try_spend(user.id, self.ante):
             bal = await self.bot.db.get_balance(user.id)
             return f"餘額不足！下注要 {fmt(self.ante)}，你只有 {fmt(bal)}"
@@ -1205,12 +1316,26 @@ class JokerGame:
         await self.bot.db.add_balance(uid, self.ante)
         await self.bot.db.stake_remove(uid)
 
+    def add_bot(self, level: str) -> Optional[str]:
+        if self.seat_count() >= JOKER_MAX_PLAYERS:
+            return "位子已滿"
+        self._bot_seq += 1
+        bid = -self._bot_seq
+        self.bots[bid] = BotPlayer(bid, level, self._bot_seq)
+        return None
+
+    def remove_bot(self) -> bool:
+        if not self.bots:
+            return False
+        self.bots.pop(next(reversed(self.bots)))
+        return True
+
     # ---------- 開局 ----------
     async def start(self):
         self.state = "playing"
         if self.lobby_view:
             self.lobby_view.stop()
-        self.order = list(self.players)
+        self.order = list(self.players) + list(self.bots)
         random.shuffle(self.order)
         self.hands = {u: [] for u in self.order}
         for i, card in enumerate(new_deck()):
@@ -1222,6 +1347,7 @@ class JokerGame:
             if not keep:
                 self.out.append(u)
         self.log = ["🃏 發牌完成，成對的牌已經先丟掉了"]
+        self._bg(self._push_hands(list(self.players)))
         self.cur = self._next_alive_index(-1)
         await self._begin_turn()
 
@@ -1235,6 +1361,55 @@ class JokerGame:
             if self.hands[self.order[j]]:
                 return j
         return start
+
+    # ---------- 手牌私訊 / 查看 ----------
+    async def hand_payload(self, uid: int, note: Optional[str] = None):
+        hand = sort_hand(self.hands.get(uid, []))
+        has_joker = any(c[0] == 0 for c in hand)
+        if not hand:
+            title, desc, color = "🃏 你的手牌（已清空）", "✅ 你已經脫身了！", discord.Color.green()
+        else:
+            title = f"🃏 你的手牌（{len(hand)} 張）"
+            desc = "😱 **鬼牌在你手上！** 想辦法把它丟給別人" if has_joker else "😌 你手上沒有鬼牌"
+            color = discord.Color.gold() if has_joker else discord.Color.green()
+        if note:
+            desc += f"\n{note}"
+        embed = discord.Embed(title=title, description=desc, color=color)
+        if self.message:
+            embed.add_field(name="牌局", value=f"[回到牌局]({self.message.jump_url})")
+        file = None
+        if hand:
+            try:
+                data = await asyncio.to_thread(render_hand, hand)
+                file = discord.File(BytesIO(data), filename="hand.png")
+                embed.set_image(url="attachment://hand.png")
+            except Exception:
+                traceback.print_exc()
+                embed.add_field(name="手牌", value="　".join(card_label(c) for c in hand), inline=False)
+        return embed, file
+
+    async def _push_hand(self, uid: int, note: Optional[str] = None):
+        if uid not in self.players or uid in self.dm_failed:
+            return
+        lock = self._dm_locks.setdefault(uid, asyncio.Lock())
+        async with lock:  # 在鎖裡才畫圖，確保永遠是最新的牌
+            try:
+                embed, file = await self.hand_payload(uid, note)
+                msg = self.hand_dm.get(uid)
+                if msg is None:
+                    kwargs = {"embed": embed}
+                    if file:
+                        kwargs["file"] = file
+                    self.hand_dm[uid] = await self.players[uid].send(**kwargs)
+                else:
+                    await msg.edit(embed=embed, attachments=[file] if file else [])
+            except discord.Forbidden:
+                self.dm_failed.add(uid)
+            except discord.HTTPException:
+                traceback.print_exc()
+
+    async def _push_hands(self, uids, note: Optional[str] = None):
+        await asyncio.gather(*(self._push_hand(u, note) for u in uids), return_exceptions=True)
 
     # ---------- 每一回合 ----------
     async def _begin_turn(self):
@@ -1251,24 +1426,30 @@ class JokerGame:
         drawer = self.order[self.cur]
         n = len(self.hands[self.target])
         embed = discord.Embed(title="🃏 抽鬼牌", color=discord.Color.blurple())
-        embed.description = (
-            f"輪到 <@{drawer}> 抽 <@{self.target}> 的牌（對方有 **{n}** 張）\n"
-            f"⏱ **{JOKER_TURN_SECONDS}** 秒內按下面的號碼選一張，逾時會自動隨機抽"
-        )
+        if drawer in self.bots:
+            hint = "🤖 電腦思考中…"
+        else:
+            hint = f"⏱ **{JOKER_TURN_SECONDS}** 秒內按下面的號碼選一張，逾時會自動隨機抽"
+        embed.description = f"輪到 {self.who(drawer)} 抽 {self.who(self.target)} 的牌（對方有 **{n}** 張）\n{hint}"
+        if self.dm_failed:
+            names = "、".join(self.who(u) for u in self.dm_failed)
+            embed.description += f"\n⚠️ {names} 沒開私訊，請按「查看我的手牌」看牌"
         lines = []
         for uid in self.order:
             cnt = len(self.hands[uid])
             pointer = "👉" if uid == drawer else ("🎯" if uid == self.target else "▫️")
             status = f"✅ 脫身（第 {self.out.index(uid) + 1} 位）" if cnt == 0 else f"🎴 {cnt} 張"
-            lines.append(f"{pointer} <@{uid}> — {status}")
+            lines.append(f"{pointer} {self.who(uid)} — {status}")
         embed.add_field(name="玩家", value="\n".join(lines), inline=False)
         embed.add_field(name="💰 獎池", value=f"**{fmt(self.pot)}**")
-        embed.add_field(name="🃏 規則", value="最後抱著鬼牌的人輸", inline=True)
+        bonus = self.system_bonus()
+        embed.add_field(name="🎁 系統獎金" if bonus else "🃏 規則",
+                        value=f"沒輸的真人 +{fmt(bonus)}" if bonus else "最後抱著鬼牌的人輸", inline=True)
         if self.log:
             embed.add_field(name="📜 最近", value="\n".join(self.log[-4:]), inline=False)
         if has_image:
             embed.set_image(url="attachment://backs.png")
-        embed.set_footer(text="按「查看我的手牌」可以私下看自己的牌（只有你看得到）")
+        embed.set_footer(text="每個人的手牌會自動私訊給你；沒收到可以按「查看我的手牌」")
         return embed
 
     async def _render_board(self):
@@ -1282,7 +1463,8 @@ class JokerGame:
         embed = self.board_embed(file is not None)
         if self.view:
             self.view.stop()
-        self.view = DrawView(self, self.order[self.cur], n, self.turn_id)
+        drawer = self.order[self.cur]
+        self.view = DrawView(self, drawer, n, self.turn_id, disabled=drawer in self.bots)
         try:
             await self.message.edit(embed=embed, attachments=[file] if file else [], view=self.view)
         except discord.NotFound:
@@ -1293,7 +1475,10 @@ class JokerGame:
     def _start_timer(self):
         self._cancel_timer()
         uid = self.order[self.cur]
-        delay = min(3, JOKER_TURN_SECONDS) if self.afk.get(uid, 0) >= 2 else JOKER_TURN_SECONDS  # 連續掛機的人快速代抽
+        if uid in self.bots:
+            self.timer = asyncio.create_task(self._bot_turn(self.turn_id, uid))
+            return
+        delay = min(3, JOKER_TURN_SECONDS) if self.afk.get(uid, 0) >= 2 else JOKER_TURN_SECONDS
         self.timer = asyncio.create_task(self._timeout(self.turn_id, uid, delay))
 
     def _cancel_timer(self):
@@ -1311,6 +1496,16 @@ class JokerGame:
         self.afk[uid] = self.afk.get(uid, 0) + 1
         n = len(self.hands[self.target])
         await self.pick(uid, random.randrange(n), turn_id=tid, auto=True)
+
+    async def _bot_turn(self, tid: int, uid: int):
+        try:
+            await asyncio.sleep(random.uniform(*BOT_DELAY))
+        except asyncio.CancelledError:
+            return
+        if self.state != "playing" or self.turn_id != tid:
+            return
+        pos = bot_pick_position(self.bots[uid].level, self.hands[self.target])
+        await self.pick(uid, pos, turn_id=tid)
 
     async def pick(self, drawer_uid: int, pos: int, turn_id: Optional[int] = None, auto: bool = False):
         async with self.lock:
@@ -1331,28 +1526,29 @@ class JokerGame:
 
             card = target_hand.pop(pos)
             mine = self.hands[drawer_uid]
-            paired = False
-            if card[0] != 0:
+            partner: Optional[Card] = None
+            key = pair_key(card)
+            if key is not None:
                 for i, c in enumerate(mine):
-                    if c[0] == card[0]:
-                        mine.pop(i)
-                        paired = True
+                    if pair_key(c) == key:
+                        partner = mine.pop(i)
                         break
-            if not paired:
+            if partner is None:
                 mine.append(card)
                 random.shuffle(mine)
 
-            text = f"🎴 <@{drawer_uid}> 抽了 <@{target}> 的一張牌"
-            if paired:
-                text += f"，湊成一對 **{RANKS[card[0] - 1]}** 丟掉"
+            text = f"🎴 {self.who(drawer_uid)} 抽了 {self.who(target)} 的一張牌"
+            if partner is not None:
+                text += f"，湊成一對 {card_label(card)}{card_label(partner)} 丟掉"
             if auto:
                 text += "（逾時自動抽）"
             self.log.append(text)
             for uid in (target, drawer_uid):
                 if not self.hands[uid] and uid not in self.out:
                     self.out.append(uid)
-                    self.log.append(f"✅ <@{uid}> 手牌清空，脫身了！")
+                    self.log.append(f"✅ {self.who(uid)} 手牌清空，脫身了！")
             self.log = self.log[-8:]
+            self._bg(self._push_hands([target, drawer_uid]))
 
             alive = self._alive()
             if len(alive) <= 1:
@@ -1373,31 +1569,43 @@ class JokerGame:
         self._cancel_timer()
         if self.view:
             self.view.stop()
-        winners = [u for u in self.players if u != loser]
-        payouts: dict[int, int] = {}
-        if loser is None or not winners:
-            payouts = {u: self.ante for u in self.players}  # 異常情況：全部退款
+        seats = list(self.order)
+        humans = list(self.players)
+        bonus = self.system_bonus()
+        payouts: dict[int, int] = {}  # 真人 → 實際入帳金額（輸家為 0）
+        if loser is None:
+            payouts = {u: self.ante for u in humans}  # 異常情況：全部退款
+            bonus = 0
+        elif loser in self.bots:
+            payouts = {u: self.ante + bonus for u in humans}  # 輸的是電腦：拿回下注 + 系統獎金
         else:
-            base, rest = divmod(self.pot, len(winners))
-            payouts = {u: base for u in winners}
-            payouts[self.out[0] if self.out and self.out[0] in payouts else winners[0]] += rest
-        for uid, amount in payouts.items():
-            await self.bot.db.add_balance(uid, amount)
-        for uid in self.players:
+            winners = [u for u in humans if u != loser]
+            if winners:
+                base, rest = divmod(self.pot, len(winners))
+                payouts = {u: base + bonus for u in winners}
+                first = next((u for u in self.out if u in payouts), winners[0])
+                payouts[first] += rest
+        for uid in humans:
+            await self.bot.db.add_balance(uid, payouts.get(uid, 0))
             await self.bot.db.stake_remove(uid)
         self._cleanup()
 
         lines = []
-        for uid in self.order:
+        for uid in seats:
             if uid == loser:
-                lines.append(f"💀 <@{uid}> — **-{fmt(self.ante)}**（抱著鬼牌）")
+                if uid > 0:
+                    lines.append(f"💀 {self.who(uid)} — **-{fmt(self.ante)}**（抱著鬼牌）")
+                else:
+                    lines.append(f"💀 {self.who(uid)} — 抱著鬼牌")
+            elif uid > 0:
+                extra = f"（含系統獎金 {fmt(bonus)}）" if bonus else ""
+                lines.append(f"🏆 {self.who(uid)} — **+{fmt(payouts[uid] - self.ante)}**{extra}")
             else:
-                lines.append(f"🏆 <@{uid}> — **+{fmt(payouts[uid] - self.ante)}**")
+                lines.append(f"🏆 {self.who(uid)}")
         embed = discord.Embed(title="🃏 抽鬼牌 · 結束", color=discord.Color.red() if loser else discord.Color.light_grey())
-        if loser:
-            embed.description = f"💀 <@{loser}> 手上留著鬼牌，輸掉了這一局！"
-        else:
-            embed.description = "牌局異常結束，所有下注都已退回。"
+        embed.description = (
+            f"💀 {self.who(loser)} 手上留著鬼牌，輸掉了這一局！" if loser else "牌局異常結束，所有下注都已退回。"
+        )
         embed.add_field(name="結算", value="\n".join(lines), inline=False)
         embed.add_field(name="💰 獎池", value=fmt(self.pot))
         if self.log:
@@ -1407,6 +1615,8 @@ class JokerGame:
             await self.message.edit(embed=embed, attachments=[], view=None)
         except discord.HTTPException:
             pass
+        note = f"🏁 牌局結束：{self.who(loser)} 抱著鬼牌輸了" if loser else "🏁 牌局結束"
+        self._bg(self._push_hands(list(self.players), note))
 
     async def cancel(self, reason: str, edit: bool = True):
         if self.state in ("finished", "cancelled"):
@@ -1436,7 +1646,7 @@ class LobbyView(discord.ui.View):
         super().__init__(timeout=JOKER_LOBBY_SECONDS)
         self.game = game
 
-    @discord.ui.button(label="加入", emoji="🙋", style=discord.ButtonStyle.success)
+    @discord.ui.button(label="加入", emoji="🙋", style=discord.ButtonStyle.success, row=0)
     async def join(self, interaction: discord.Interaction, button: discord.ui.Button):
         g = self.game
         start_now = False
@@ -1446,13 +1656,13 @@ class LobbyView(discord.ui.View):
             err = await g.add_player(interaction.user)
             if err:
                 return await interaction.response.send_message(f"❌ {err}", ephemeral=True)
-            start_now = len(g.players) >= JOKER_MAX_PLAYERS
+            start_now = g.seat_count() >= JOKER_MAX_PLAYERS
         if start_now:
             await interaction.response.defer()
             return await g.start()
         await interaction.response.edit_message(embed=g.lobby_embed(), view=self)
 
-    @discord.ui.button(label="離開", emoji="🚪", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="離開", emoji="🚪", style=discord.ButtonStyle.secondary, row=0)
     async def leave(self, interaction: discord.Interaction, button: discord.ui.Button):
         g = self.game
         async with g.lock:
@@ -1465,7 +1675,7 @@ class LobbyView(discord.ui.View):
             await g.remove_player(interaction.user.id)
         await interaction.response.edit_message(embed=g.lobby_embed(), view=self)
 
-    @discord.ui.button(label="開始", emoji="▶️", style=discord.ButtonStyle.primary)
+    @discord.ui.button(label="開始", emoji="▶️", style=discord.ButtonStyle.primary, row=0)
     async def start_game(self, interaction: discord.Interaction, button: discord.ui.Button):
         g = self.game
         if interaction.user.id != g.host.id:
@@ -1473,14 +1683,14 @@ class LobbyView(discord.ui.View):
         async with g.lock:
             if g.state != "lobby":
                 return await interaction.response.send_message("❌ 這場牌局已經開始或結束了", ephemeral=True)
-            if len(g.players) < JOKER_MIN_PLAYERS:
+            if g.seat_count() < JOKER_MIN_PLAYERS:
                 return await interaction.response.send_message(
-                    f"❌ 至少要 {JOKER_MIN_PLAYERS} 個人才能開始（目前 {len(g.players)} 人）", ephemeral=True
+                    f"❌ 至少要 {JOKER_MIN_PLAYERS} 位才能開始（目前 {g.seat_count()} 位），可以按下面的 🤖 加入電腦", ephemeral=True
                 )
         await interaction.response.defer()
         await g.start()
 
-    @discord.ui.button(label="取消", emoji="✖️", style=discord.ButtonStyle.danger)
+    @discord.ui.button(label="取消", emoji="✖️", style=discord.ButtonStyle.danger, row=0)
     async def cancel_game(self, interaction: discord.Interaction, button: discord.ui.Button):
         g = self.game
         if interaction.user.id != g.host.id:
@@ -1488,26 +1698,73 @@ class LobbyView(discord.ui.View):
         await interaction.response.defer()
         await g.cancel("房主取消了牌局")
 
+    async def _add_bot(self, interaction: discord.Interaction, level: str):
+        g = self.game
+        if interaction.user.id != g.host.id:
+            return await interaction.response.send_message("❌ 只有房主可以加入電腦", ephemeral=True)
+        async with g.lock:
+            if g.state != "lobby":
+                return await interaction.response.send_message("❌ 這場牌局已經開始或結束了", ephemeral=True)
+            err = g.add_bot(level)
+            if err:
+                return await interaction.response.send_message(f"❌ {err}", ephemeral=True)
+        await interaction.response.edit_message(embed=g.lobby_embed(), view=self)
+
+    @discord.ui.button(label="簡單", emoji="🤖", style=discord.ButtonStyle.secondary, row=1)
+    async def bot_easy(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._add_bot(interaction, "easy")
+
+    @discord.ui.button(label="一般", emoji="🤖", style=discord.ButtonStyle.secondary, row=1)
+    async def bot_normal(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._add_bot(interaction, "normal")
+
+    @discord.ui.button(label="困難", emoji="🤖", style=discord.ButtonStyle.secondary, row=1)
+    async def bot_hard(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._add_bot(interaction, "hard")
+
+    @discord.ui.button(label="移除電腦", emoji="🗑️", style=discord.ButtonStyle.secondary, row=1)
+    async def bot_remove(self, interaction: discord.Interaction, button: discord.ui.Button):
+        g = self.game
+        if interaction.user.id != g.host.id:
+            return await interaction.response.send_message("❌ 只有房主可以移除電腦", ephemeral=True)
+        async with g.lock:
+            if g.state != "lobby":
+                return await interaction.response.send_message("❌ 這場牌局已經開始或結束了", ephemeral=True)
+            if not g.remove_bot():
+                return await interaction.response.send_message("❌ 目前沒有電腦可以移除", ephemeral=True)
+        await interaction.response.edit_message(embed=g.lobby_embed(), view=self)
+
     async def on_timeout(self):
         if self.game.state == "lobby":
             await self.game.cancel("等太久沒人開始，已自動取消")
 
 
 class DrawView(discord.ui.View):
-    """抽牌畫面：被抽的牌用號碼按鈕表示，只有輪到的人能按。"""
+    """抽牌畫面：被抽的牌用號碼表示（24 張以內用按鈕，更多用選單），只有輪到的人能選。"""
 
-    def __init__(self, game: JokerGame, drawer_id: int, n: int, turn_id: int):
+    def __init__(self, game: JokerGame, drawer_id: int, n: int, turn_id: int, disabled: bool = False):
         super().__init__(timeout=None)
         self.game = game
         self.drawer_id = drawer_id
         self.turn_id = turn_id
-        for i in range(n):
-            btn = discord.ui.Button(label=str(i + 1), style=discord.ButtonStyle.secondary, row=i // 5)
-            btn.callback = self._make_callback(i)
-            self.add_item(btn)
-        hand_btn = discord.ui.Button(
-            label="查看我的手牌", emoji="🃏", style=discord.ButtonStyle.primary, row=(n - 1) // 5 + 1
-        )
+        if n <= 24:
+            for i in range(n):
+                btn = discord.ui.Button(label=str(i + 1), style=discord.ButtonStyle.secondary,
+                                        row=i // 5, disabled=disabled)
+                btn.callback = self._make_callback(i)
+                self.add_item(btn)
+            rows_used = (n + 4) // 5
+            hand_row = rows_used - 1 if n % 5 else rows_used
+        else:
+            for si, start in enumerate(range(0, n, 25)):
+                end = min(n, start + 25)
+                options = [discord.SelectOption(label=f"第 {i + 1} 張", value=str(i)) for i in range(start, end)]
+                select = discord.ui.Select(placeholder=f"選一張牌（{start + 1}～{end}）", options=options,
+                                           row=si, disabled=disabled)
+                select.callback = self._make_select_callback(select)
+                self.add_item(select)
+            hand_row = (n + 24) // 25
+        hand_btn = discord.ui.Button(label="查看我的手牌", emoji="🃏", style=discord.ButtonStyle.primary, row=hand_row)
         hand_btn.callback = self._show_hand
         self.add_item(hand_btn)
 
@@ -1520,29 +1777,22 @@ class DrawView(discord.ui.View):
 
         return callback
 
+    def _make_select_callback(self, select: discord.ui.Select):
+        async def callback(interaction: discord.Interaction):
+            if interaction.user.id != self.drawer_id:
+                return await interaction.response.send_message("❌ 現在不是你抽牌喔", ephemeral=True)
+            await interaction.response.defer()
+            await self.game.pick(self.drawer_id, int(select.values[0]), turn_id=self.turn_id)
+
+        return callback
+
     async def _show_hand(self, interaction: discord.Interaction):
         g = self.game
         uid = interaction.user.id
-        if uid not in g.hands:
+        if uid not in g.players or uid not in g.hands:
             return await interaction.response.send_message("❌ 你不在這場牌局裡", ephemeral=True)
-        hand = sort_hand(g.hands[uid])
-        if not hand:
-            return await interaction.response.send_message("✅ 你已經脫身了，不用再看牌！", ephemeral=True)
         await interaction.response.defer(ephemeral=True)
-        has_joker = any(c[0] == 0 for c in hand)
-        embed = discord.Embed(
-            title=f"🃏 你的手牌（{len(hand)} 張）",
-            description="😱 **鬼牌在你手上！** 想辦法把它丟給別人" if has_joker else "😌 你手上沒有鬼牌",
-            color=discord.Color.gold() if has_joker else discord.Color.green(),
-        )
-        file = None
-        try:
-            data = await asyncio.to_thread(render_hand, hand)
-            file = discord.File(BytesIO(data), filename="hand.png")
-            embed.set_image(url="attachment://hand.png")
-        except Exception:
-            traceback.print_exc()
-            embed.add_field(name="手牌", value="　".join(card_label(c) for c in hand))
+        embed, file = await g.hand_payload(uid)
         if file:
             await interaction.followup.send(embed=embed, file=file, ephemeral=True)
         else:
@@ -1553,8 +1803,8 @@ class JokerCog(commands.Cog):
     def __init__(self, bot: EconomyBot):
         self.bot = bot
 
-    @app_commands.command(name="joker", description="開一場多人抽鬼牌！最後抱著鬼牌的人輸掉下注")
-    @app_commands.describe(bet="每人下注金額")
+    @app_commands.command(name="joker", description="開一場抽鬼牌！可以找朋友或加電腦，最後抱著鬼牌的人輸掉下注")
+    @app_commands.describe(bet="每位真人下注金額")
     @app_commands.guild_only()
     async def joker(self, interaction: discord.Interaction, bet: app_commands.Range[int, MIN_BET, MAX_BET]):
         channel = interaction.channel
@@ -1586,7 +1836,7 @@ class JokerCog(commands.Cog):
             return await interaction.followup.send(
                 "❌ 機器人無法在這個頻道發送訊息，請確認它有「傳送訊息」與「嵌入連結」權限（已退回下注）", ephemeral=True
             )
-        await interaction.followup.send("✅ 牌局已建立，等其他人按「加入」吧！", ephemeral=True)
+        await interaction.followup.send("✅ 牌局已建立！等朋友按「加入」，或按 🤖 加入電腦，再按「開始」", ephemeral=True)
 
 
 # =====================================================
